@@ -66833,9 +66833,9 @@ var ArchiveToolType;
     ArchiveToolType["BSD"] = "bsd";
 })(ArchiveToolType || (ArchiveToolType = {}));
 // The default number of retry attempts.
-const DefaultRetryAttempts = 2;
+const constants_DefaultRetryAttempts = 2;
 // The default delay in milliseconds between retry attempts.
-const DefaultRetryDelay = 5000;
+const constants_DefaultRetryDelay = 5000;
 // Socket timeout in milliseconds during download.  If no traffic is received
 // over the socket during this period, the socket is destroyed and the download
 // is aborted.
@@ -71732,6 +71732,8 @@ function getOctokit(token, options, ...additionalPlugins) {
     return new GitHubWithPlugins(getOctokitOptions(token, options));
 }
 //# sourceMappingURL=github.js.map
+;// CONCATENATED MODULE: external "timers/promises"
+const promises_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("timers/promises");
 ;// CONCATENATED MODULE: ./node_modules/@actions/cache/lib/internal/requestUtils.js
 var requestUtils_awaiter = (undefined && undefined.__awaiter) || function (thisArg, _arguments, P, generator) {
     function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
@@ -71774,7 +71776,7 @@ function sleep(milliseconds) {
     });
 }
 function retry(name_1, method_1, getStatusCode_1) {
-    return requestUtils_awaiter(this, arguments, void 0, function* (name, method, getStatusCode, maxAttempts = DefaultRetryAttempts, delay = DefaultRetryDelay, onError = undefined) {
+    return requestUtils_awaiter(this, arguments, void 0, function* (name, method, getStatusCode, maxAttempts = constants_DefaultRetryAttempts, delay = constants_DefaultRetryDelay, onError = undefined) {
         let errorMessage = '';
         let attempt = 1;
         while (attempt <= maxAttempts) {
@@ -71813,7 +71815,7 @@ function retry(name_1, method_1, getStatusCode_1) {
     });
 }
 function requestUtils_retryTypedResponse(name_1, method_1) {
-    return requestUtils_awaiter(this, arguments, void 0, function* (name, method, maxAttempts = DefaultRetryAttempts, delay = DefaultRetryDelay) {
+    return requestUtils_awaiter(this, arguments, void 0, function* (name, method, maxAttempts = constants_DefaultRetryAttempts, delay = constants_DefaultRetryDelay) {
         return yield retry(name, method, (response) => response.statusCode, maxAttempts, delay, 
         // If the error object contains the statusCode property, extract it and return
         // an TypedResponse<T> so it can be processed by the retry logic.
@@ -94105,6 +94107,7 @@ var downloadUtils_awaiter = (undefined && undefined.__awaiter) || function (this
 
 
 
+
 /**
  * Pipes the body of a HTTP response to a stream
  *
@@ -94396,23 +94399,33 @@ function getDownloadCommandPipeForWget(url) {
 }
 // Newer download tech
 /**
- * Download the cache using the Actions toolkit http-client concurrently
+ * Download the cache using the Actions toolkit http-client concurrently, in
+ * 4 MiB ranges. A range is cut only when its bytes stop coming for
+ * options.timeoutInMs; a slow but steady range is left to finish, because a
+ * retry would only rejoin the store's slow first read of that object. A cut or
+ * dropped range resumes from the bytes it already has. The whole download gets
+ * options.segmentTimeoutInMs, after which it fails and the restore is a miss.
  *
  * @param archiveLocation the URL for the cache
  * @param archivePath the local path where the cache is saved
  */
 function downloadCacheHttpClientConcurrent(archiveLocation, archivePath, options) {
     return downloadUtils_awaiter(this, void 0, void 0, function* () {
-        var _a;
+        var _a, _b;
+        const stallMs = (_a = options.timeoutInMs) !== null && _a !== void 0 ? _a : 30000;
+        const budgetMs = options.segmentTimeoutInMs && options.segmentTimeoutInMs > 0
+            ? options.segmentTimeoutInMs
+            : 600000;
         const archiveDescriptor = yield external_fs_.promises.open(archivePath, 'w');
         const httpClient = new lib_HttpClient('Warpbuilds/cache', undefined, {
-            socketTimeout: options.timeoutInMs,
+            socketTimeout: stallMs,
             keepAlive: true
         });
+        const run = new Run(httpClient, budgetMs);
+        let progress;
         try {
             // Use Range request to get total file size (works with PresignGetObject URLs)
-            const res = yield requestUtils_retryHttpClientResponse('downloadCacheMetadata', () => downloadUtils_awaiter(this, void 0, void 0, function* () { return yield httpClient.get(archiveLocation, { Range: 'bytes=0-0' }); }));
-            const contentRange = res.message.headers['content-range'];
+            const { contentRange, etag } = yield probeSize(run, archiveLocation);
             if (!contentRange) {
                 throw new Error('Content-Range header not found - server may not support range requests');
             }
@@ -94426,101 +94439,262 @@ function downloadCacheHttpClientConcurrent(archiveLocation, archivePath, options
             if (Number.isNaN(length)) {
                 throw new Error(`Could not interpret Content-Length: ${length}`);
             }
-            const downloads = [];
+            yield archiveDescriptor.truncate(length);
             const blockSize = 4 * 1024 * 1024;
-            for (let offset = 0; offset < length; offset += blockSize) {
-                const count = Math.min(blockSize, length - offset);
-                downloads.push({
-                    offset,
-                    promiseGetter: () => downloadUtils_awaiter(this, void 0, void 0, function* () {
-                        return yield downloadSegmentRetry(httpClient, archiveLocation, offset, count);
-                    })
-                });
-            }
-            // reverse to use .pop instead of .shift
-            downloads.reverse();
-            let actives = 0;
+            let next = 0;
             let bytesDownloaded = 0;
-            const progress = new DownloadProgress(length);
+            progress = new DownloadProgress(length);
             progress.startDisplayTimer();
             const progressFn = progress.onProgress();
-            const activeDownloads = [];
-            let nextDownload;
-            const waitAndWrite = () => downloadUtils_awaiter(this, void 0, void 0, function* () {
-                const segment = yield Promise.race(Object.values(activeDownloads));
-                yield archiveDescriptor.write(segment.buffer, 0, segment.count, segment.offset);
-                actives--;
-                delete activeDownloads[segment.offset];
-                bytesDownloaded += segment.count;
-                progressFn({ loadedBytes: bytesDownloaded });
-            });
-            while ((nextDownload = downloads.pop())) {
-                activeDownloads[nextDownload.offset] = nextDownload.promiseGetter();
-                actives++;
-                if (actives >= ((_a = options.downloadConcurrency) !== null && _a !== void 0 ? _a : 10)) {
-                    yield waitAndWrite();
+            const range = {
+                run,
+                archiveLocation,
+                etag,
+                fd: archiveDescriptor,
+                length,
+                stallMs,
+                onBytes: n => {
+                    bytesDownloaded += n;
+                    progressFn({ loadedBytes: bytesDownloaded });
                 }
+            };
+            const worker = () => downloadUtils_awaiter(this, void 0, void 0, function* () {
+                while (!run.failure && next < length) {
+                    const offset = next;
+                    next += blockSize;
+                    yield downloadRange(range, offset, Math.min(blockSize, length - offset));
+                }
+            });
+            const workers = Math.min((_b = options.downloadConcurrency) !== null && _b !== void 0 ? _b : 10, Math.ceil(length / blockSize));
+            yield Promise.all(Array.from({ length: workers }, () => downloadUtils_awaiter(this, void 0, void 0, function* () { return worker().catch(err => run.fail(err)); })));
+            if (run.failure)
+                throw run.failure;
+            if (bytesDownloaded !== length) {
+                throw new Error(`Cache download ended with ${bytesDownloaded} of ${length} bytes`);
             }
-            while (actives > 0) {
-                yield waitAndWrite();
+            if (run.resumed > 0) {
+                info(`Cache download resumed ${run.resumed} time(s) after a stalled or dropped connection`);
             }
-            progress.stopDisplayTimer();
         }
         finally {
+            progress === null || progress === void 0 ? void 0 : progress.stopDisplayTimer();
+            run.close();
             httpClient.dispose();
             yield archiveDescriptor.close();
         }
     });
 }
-function downloadSegmentRetry(httpClient, archiveLocation, offset, count) {
+/**
+ * One download's shared state: its deadline, the bodies being read, and the
+ * first failure. A failure, or the deadline, closes every connection and ends
+ * every sleep, so the download ends without waiting on its slowest request.
+ */
+class Run {
+    constructor(httpClient, budgetMs) {
+        this.httpClient = httpClient;
+        this.resumed = 0;
+        this.live = new Set();
+        this.ended = new AbortController();
+        // setTimeout can't wait longer than 2^31-1 ms.
+        this.timer = setTimeout(() => this.fail(new Error(`Cache download did not finish within ${Math.round(budgetMs / 1000)} s`)), Math.min(budgetMs, Math.pow(2, 31) - 1));
+    }
+    // Disposing the client destroys its sockets, so requests still waiting for
+    // headers fail too. Behind a proxy it can't reach them; they end at their
+    // socket timeout.
+    fail(err) {
+        if (this.failure)
+            return;
+        this.failure = err;
+        for (const m of this.live)
+            m.destroy();
+        this.httpClient.dispose();
+        this.ended.abort();
+    }
+    close() {
+        clearTimeout(this.timer);
+    }
+    // Waits ms, or less if the download fails first.
+    sleep(ms) {
+        return downloadUtils_awaiter(this, void 0, void 0, function* () {
+            yield (0,promises_namespaceObject.setTimeout)(ms, undefined, { signal: this.ended.signal }).catch(() => undefined);
+        });
+    }
+    get(url, range, etag) {
+        return downloadUtils_awaiter(this, void 0, void 0, function* () {
+            const headers = { Range: range };
+            if (etag)
+                headers['If-Match'] = etag;
+            return yield this.httpClient.get(url, headers);
+        });
+    }
+}
+/**
+ * Asks for the first byte to learn the archive's size and version, retrying a
+ * few times, and returns its Content-Range and ETag headers. Only the headers
+ * are read.
+ */
+function probeSize(run, url) {
     return downloadUtils_awaiter(this, void 0, void 0, function* () {
-        const retries = 5;
-        let failures = 0;
-        while (true) {
+        var _a, _b;
+        for (let attempt = 1;; attempt++) {
             try {
-                const timeout = 30000;
-                const result = yield promiseWithTimeout(timeout, downloadSegment(httpClient, archiveLocation, offset, count));
-                if (typeof result === 'string') {
-                    throw new Error('downloadSegmentRetry failed due to timeout');
+                const res = yield run.get(url, 'bytes=0-0');
+                res.message.destroy();
+                const status = (_a = res.message.statusCode) !== null && _a !== void 0 ? _a : 0;
+                if (status === 200 || status === 206) {
+                    return {
+                        contentRange: res.message.headers['content-range'],
+                        etag: res.message.headers['etag']
+                    };
                 }
-                return result;
+                if (!retryable(status) || attempt >= 3) {
+                    throw fatal(`Cache size request answered ${status}`);
+                }
+                core_debug(`Cache size request attempt ${attempt} answered ${status}`);
             }
             catch (err) {
-                if (failures >= retries) {
-                    throw err;
-                }
-                failures++;
+                if (run.failure || err.fatal || attempt >= 3)
+                    throw (_b = run.failure) !== null && _b !== void 0 ? _b : err;
+                core_debug(`Cache size request attempt ${attempt}: ${err.message}`);
             }
+            yield run.sleep(5000);
         }
     });
 }
-function downloadSegment(httpClient, archiveLocation, offset, count) {
+// How long a range may go with no bytes at all, across its retries, before it
+// fails the download.
+const maxQuietMs = 120000;
+/**
+ * Downloads bytes offset..offset+count-1 into the archive, resuming after a
+ * stall, a dropped connection or a server error until the range is whole.
+ */
+function downloadRange(c, offset, count) {
     return downloadUtils_awaiter(this, void 0, void 0, function* () {
-        const partRes = yield requestUtils_retryHttpClientResponse('downloadCachePart', () => downloadUtils_awaiter(this, void 0, void 0, function* () {
-            return yield httpClient.get(archiveLocation, {
-                Range: `bytes=${offset}-${offset + count - 1}`
-            });
-        }));
-        if (!partRes.readBodyBuffer) {
-            throw new Error('Expected HttpClientResponse to implement readBodyBuffer');
+        var _a, _b, _c;
+        const end = offset + count - 1;
+        let got = 0;
+        let tries = 0;
+        let quietSince = Date.now();
+        while (got < count) {
+            if (c.run.failure)
+                throw c.run.failure;
+            if (tries > 0)
+                c.run.resumed++;
+            tries++;
+            const start = offset + got;
+            let n = 0;
+            try {
+                const res = yield c.run.get(c.archiveLocation, `bytes=${start}-${end}`, c.etag);
+                const status = (_a = res.message.statusCode) !== null && _a !== void 0 ? _a : 0;
+                if (status !== 206) {
+                    res.message.destroy();
+                    if (status === 412) {
+                        throw fatal('The cache archive changed while it was downloading');
+                    }
+                    if (!retryable(status)) {
+                        throw fatal(`Cache range request answered ${status}`);
+                    }
+                    throw new Error(`Cache range request answered ${status}`);
+                }
+                const contentRange = (_b = res.message.headers['content-range']) !== null && _b !== void 0 ? _b : '';
+                if (contentRange !== `bytes ${start}-${end}/${c.length}`) {
+                    res.message.destroy();
+                    throw fatal(`Cache range request for bytes ${start}-${end} answered "${contentRange}"`);
+                }
+                n = yield readBody(c, res.message, start, end - start + 1);
+            }
+            catch (err) {
+                if (err.fatal || c.run.failure)
+                    throw (_c = c.run.failure) !== null && _c !== void 0 ? _c : err;
+                core_debug(`Cache range ${start}: ${err.message}`);
+            }
+            got += n;
+            if (n > 0) {
+                quietSince = Date.now();
+                continue;
+            }
+            if (Date.now() - quietSince >= maxQuietMs) {
+                throw new Error(`Cache range at byte ${start} brought no data for ${Math.round(maxQuietMs / 1000)} s`);
+            }
+            yield c.run.sleep(Math.min(1000 * Math.pow(2, Math.min(tries - 1, 3)), 10000));
         }
-        return {
-            offset,
-            count,
-            buffer: yield partRes.readBodyBuffer()
-        };
     });
 }
-const promiseWithTimeout = (timeoutMs, promise) => downloadUtils_awaiter(void 0, void 0, void 0, function* () {
-    let timeoutHandle;
-    const timeoutPromise = new Promise(resolve => {
-        timeoutHandle = setTimeout(() => resolve('timeout'), timeoutMs);
+// Statuses worth asking again for: server errors and throttling.
+function retryable(status) {
+    return status >= 500 || status === 429 || status === 408;
+}
+// An error that retrying the range can't fix: it fails the whole download.
+function fatal(message) {
+    return Object.assign(new Error(message), { fatal: true });
+}
+/**
+ * Writes the body into the archive at position as it arrives and returns how
+ * many bytes it wrote. The body is closed when no bytes come for stallMs; what
+ * came before that is kept. A body longer than expected fails the download.
+ */
+function readBody(c, msg, position, expected) {
+    return downloadUtils_awaiter(this, void 0, void 0, function* () {
+        c.run.live.add(msg);
+        if (c.run.failure)
+            msg.destroy();
+        let n = 0;
+        let writes = Promise.resolve();
+        let writeError;
+        let timer;
+        const arm = () => {
+            clearTimeout(timer);
+            timer = setTimeout(() => msg.destroy(new Error('no bytes came in time')), c.stallMs);
+        };
+        try {
+            yield new Promise(resolve => {
+                arm();
+                msg.on('data', (chunk) => {
+                    if (n + chunk.length > expected) {
+                        writeError !== null && writeError !== void 0 ? writeError : (writeError = fatal(`Cache range at byte ${position} sent more than ${expected} bytes`));
+                        msg.destroy();
+                        return;
+                    }
+                    const at = position + n;
+                    n += chunk.length;
+                    writes = writes
+                        .then(() => downloadUtils_awaiter(this, void 0, void 0, function* () {
+                        if (!c.run.failure)
+                            yield writeAll(c.fd, chunk, at);
+                    }))
+                        .catch(err => {
+                        writeError !== null && writeError !== void 0 ? writeError : (writeError = fatal(`Writing the cache archive: ${err.message}`));
+                        msg.destroy();
+                    });
+                    c.onBytes(chunk.length);
+                    arm();
+                });
+                msg.on('close', () => resolve());
+                msg.on('error', err => core_debug(`Cache range ${position}: ${err.message}`));
+            });
+        }
+        finally {
+            clearTimeout(timer);
+            c.run.live.delete(msg);
+        }
+        yield writes;
+        if (writeError)
+            throw writeError;
+        return n;
     });
-    return Promise.race([promise, timeoutPromise]).then(result => {
-        clearTimeout(timeoutHandle);
-        return result;
+}
+// Writes all of buffer at position, however many writes that takes.
+function writeAll(fd, buffer, position) {
+    return downloadUtils_awaiter(this, void 0, void 0, function* () {
+        let done = 0;
+        while (done < buffer.length) {
+            const { bytesWritten } = yield fd.write(buffer, done, buffer.length - done, position + done);
+            if (bytesWritten <= 0)
+                throw new Error('the write made no progress');
+            done += bytesWritten;
+        }
     });
-});
+}
 //# sourceMappingURL=downloadUtils.js.map
 ;// CONCATENATED MODULE: ./node_modules/@actions/cache/lib/internal/uploadUtils.js
 var uploadUtils_awaiter = (undefined && undefined.__awaiter) || function (thisArg, _arguments, P, generator) {
@@ -135669,6 +135843,13 @@ var cacheHttpClient_awaiter = (undefined && undefined.__awaiter) || function (th
 
 
 const versionSalt = '1.0';
+// The limit on a whole S3/R2 download, in WARPBUILD_CACHE_DOWNLOAD_TIMEOUT_MINS.
+// SEGMENT_DOWNLOAD_TIMEOUT_MINS was never read for S3/R2, so values set for it
+// don't apply here. Unset or 0 keeps the 10 minute default.
+function getDownloadTimeoutMs() {
+    const mins = Number(process.env['WARPBUILD_CACHE_DOWNLOAD_TIMEOUT_MINS']);
+    return mins > 0 && isFinite(mins) ? mins * 60 * 1000 : undefined;
+}
 function getCacheApiUrl(resource) {
     var _a;
     const baseUrl = (_a = process.env['WARPBUILD_CACHE_URL']) !== null && _a !== void 0 ? _a : 'https://cache.warpbuild.com';
@@ -135840,7 +136021,8 @@ function downloadCache(provider, archiveLocation, archivePath, gcsToken) {
                     //   Math.min(numberOfConnections, 30)
                     // )
                     yield downloadCacheHttpClientConcurrent(archiveLocation, archivePath, {
-                        timeoutInMs: 30000
+                        timeoutInMs: 30000,
+                        segmentTimeoutInMs: getDownloadTimeoutMs()
                     });
                 }
                 break;
