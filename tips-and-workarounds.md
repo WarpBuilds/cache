@@ -2,9 +2,11 @@
 
 ## Cache segment restore timeout
 
-WarpCache has a segment download timeout similarly to GitHub. The segment download timeout will allow the segment download to get aborted and hence allow the job to proceed with a cache miss.
+WarpCache downloads a cache stored on S3 or R2 in segments. A segment is cut only when its bytes stop coming for 30 seconds, and a cut segment resumes from the bytes it already has, so a slow but steady download is left to finish.
 
-Default value of this timeout is 10 minutes and can be customized by specifying an [environment variable](https://docs.github.com/en/actions/learn-github-actions/environment-variables) named `SEGMENT_DOWNLOAD_TIMEOUT_MINS` with timeout value in minutes.
+The whole download is limited to 10 minutes. When it runs out, the download is aborted and the job continues with a cache miss. To change the limit, set an [environment variable](https://docs.github.com/en/actions/learn-github-actions/environment-variables) named `WARPBUILD_CACHE_DOWNLOAD_TIMEOUT_MINS` to the number of minutes. A value of `0` or less keeps the default. Raise it if you would rather wait out a slow restore than run the job without the cache.
+
+`SEGMENT_DOWNLOAD_TIMEOUT_MINS`, which `actions/cache` uses for this, has no effect in WarpCache v2.
 
 ## Update a cache
 

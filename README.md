@@ -51,7 +51,7 @@ Create a workflow `.yml` file in your repository's `.github/workflows` directory
 
 #### Environment Variables
 
-* `SEGMENT_DOWNLOAD_TIMEOUT_MINS` - Segment download timeout (in minutes, default `10`) to abort download of the segment if not completed in the defined number of minutes. Not used for caches stored on S3 or R2. [Read more](https://github.com/actions/cache/blob/main/tips-and-workarounds.md#cache-segment-restore-timeout)
+* `SEGMENT_DOWNLOAD_TIMEOUT_MINS` - Has no effect in WarpCache v2. Use `WARPBUILD_CACHE_DOWNLOAD_TIMEOUT_MINS` to limit a cache download. [Read more](./tips-and-workarounds.md#cache-segment-restore-timeout)
 * `WARPBUILD_CACHE_DOWNLOAD_TIMEOUT_MINS` - Limit on a whole cache download from S3 or R2 (in minutes, default `10`). Within it, a segment is cut only when its bytes stop coming for 30 seconds, and it resumes from the bytes it already has. A value of `0` or less keeps the default.
 
 ### Outputs
