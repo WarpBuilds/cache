@@ -94759,7 +94759,6 @@ var uploadUtils_awaiter = (undefined && undefined.__awaiter) || function (thisAr
 
 
 
-
 function getContentRange(start, end) {
     // Format: `bytes start-end/filesize
     // start and end are inclusive
@@ -94796,30 +94795,33 @@ function uploadChunk(resourceUrl, openStream, partNumber, start, end) {
         }
     });
 }
+// Each piece is read into memory before its PUT, so a big piece lowers how many are in flight.
+const maxConcurrentUploads = 16;
+const maxInFlightBytes = (/* unused pure expression or super */ null && (512 * 1024 * 1024));
+/** How many pieces of pieceSize bytes uploadFileToS3 sends at once. */
+function uploadConcurrency(pieceSize, pieces) {
+    return Math.max(1, Math.min(maxConcurrentUploads, pieces, Math.floor(maxInFlightBytes / Math.max(pieceSize, 1))));
+}
 function uploadUtils_uploadFileToS3(preSignedURLs, archivePath) {
     return uploadUtils_awaiter(this, void 0, void 0, function* () {
         const fileSize = utils.getArchiveFileSizeInBytes(archivePath);
         const numberOfChunks = preSignedURLs.length;
-        let concurrency = 4;
-        // Adjust concurrency based on the number of cpu cores
-        if (os.cpus().length > 4) {
-            concurrency = 8;
-        }
+        const chunkSize = Math.ceil(fileSize / numberOfChunks);
+        const concurrency = uploadConcurrency(chunkSize, numberOfChunks);
         const fd = fs.openSync(archivePath, 'r');
-        core.debug(`Awaiting all uploads with concurrency limit of ${concurrency}`);
-        let offset = 0;
-        const completedParts = [];
-        try {
-            for (let i = 0; i < numberOfChunks; i += concurrency) {
-                const batch = preSignedURLs
-                    .slice(i, i + concurrency)
-                    .map((presignedURL, index) => uploadUtils_awaiter(this, void 0, void 0, function* () {
-                    const chunkIndex = i + index;
-                    const chunkSize = Math.ceil(fileSize / numberOfChunks);
-                    const start = offset;
-                    const end = offset + chunkSize - 1;
-                    offset += chunkSize;
-                    return uploadChunk(presignedURL, () => fs
+        core.debug(`Uploading ${numberOfChunks} pieces, ${concurrency} at a time`);
+        // A worker takes the next piece as soon as its last one is done. After a failure no
+        // new piece starts, and the pieces in flight finish before the file is closed.
+        const completedParts = new Array(numberOfChunks);
+        let next = 0;
+        let failure;
+        const worker = () => uploadUtils_awaiter(this, void 0, void 0, function* () {
+            while (failure === undefined && next < numberOfChunks) {
+                const chunkIndex = next++;
+                const start = chunkIndex * chunkSize;
+                const end = start + chunkSize - 1;
+                try {
+                    completedParts[chunkIndex] = yield uploadChunk(preSignedURLs[chunkIndex], () => fs
                         .createReadStream(archivePath, {
                         fd,
                         start,
@@ -94830,10 +94832,16 @@ function uploadUtils_uploadFileToS3(preSignedURLs, archivePath) {
                         core.debug(JSON.stringify(error));
                         throw new Error(`Cache upload failed because file read failed with ${error.message}`);
                     }), chunkIndex + 1, start, end);
-                }));
-                const batchResults = yield Promise.all(batch);
-                completedParts.push(...batchResults);
+                }
+                catch (error) {
+                    failure !== null && failure !== void 0 ? failure : (failure = error);
+                }
             }
+        });
+        try {
+            yield Promise.all(Array.from({ length: concurrency }, worker));
+            if (failure !== undefined)
+                throw failure;
             return completedParts;
         }
         finally {
