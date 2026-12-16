@@ -98266,10 +98266,10 @@ function downloadUtils_downloadCacheHttpClientConcurrent(archiveLocation, archiv
 }
 /**
  * Downloads a cache stored as separate chunk objects into one archive, each
- * chunk after the ones before it, in 4 MiB ranges as
- * downloadCacheHttpClientConcurrent does. The ranges of all chunks share one
- * set of connections and one deadline. The sizes come from the cache service,
- * so there is no size probe, and chunks are written once, so no If-Match.
+ * chunk after the ones before it and each with one request, so a CDN miss
+ * fills a chunk with one fetch from storage. The chunks share one set of
+ * connections and one deadline. The sizes come from the cache service, so
+ * there is no size probe, and chunks are written once, so no If-Match.
  */
 function downloadUtils_downloadCacheChunksConcurrent(chunks, archivePath, options) {
     return downloadUtils_awaiter(this, void 0, void 0, function* () {
@@ -98331,7 +98331,7 @@ function downloadObjects(archivePath, options, plan) {
                     yield downloadRange(...r.value);
                 }
             });
-            const workers = Math.min((_b = options.downloadConcurrency) !== null && _b !== void 0 ? _b : 10, objects.reduce((n, o) => n + Math.ceil(o.size / blockSize), 0));
+            const workers = Math.min((_b = options.downloadConcurrency) !== null && _b !== void 0 ? _b : 10, objects.reduce((n, o) => n + (o.chunk === undefined ? Math.ceil(o.size / blockSize) : 1), 0));
             yield Promise.all(Array.from({ length: workers }, () => downloadUtils_awaiter(this, void 0, void 0, function* () { return worker().catch(err => run.fail(err)); })));
             if (run.failure)
                 throw run.failure;
@@ -98432,11 +98432,13 @@ function probeSize(run, url) {
 function rangeName(c) {
     return c.chunk === undefined ? 'Cache range' : `Cache chunk ${c.chunk} range`;
 }
-// Every range of every object, in archive order.
+// Every range of every object, in archive order: 4 MiB ranges of a single
+// object, one range per chunk.
 function* blocks(contexts) {
     for (const c of contexts) {
-        for (let offset = 0; offset < c.length; offset += blockSize) {
-            yield [c, offset, Math.min(blockSize, c.length - offset)];
+        const step = c.chunk === undefined ? blockSize : c.length;
+        for (let offset = 0; offset < c.length; offset += step) {
+            yield [c, offset, Math.min(step, c.length - offset)];
         }
     }
 }
