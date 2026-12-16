@@ -98244,19 +98244,7 @@ function downloadUtils_getDownloadCommandPipeForWget(url) {
  */
 function downloadUtils_downloadCacheHttpClientConcurrent(archiveLocation, archivePath, options) {
     return downloadUtils_awaiter(this, void 0, void 0, function* () {
-        var _a, _b;
-        const stallMs = (_a = options.timeoutInMs) !== null && _a !== void 0 ? _a : 30000;
-        const budgetMs = options.segmentTimeoutInMs && options.segmentTimeoutInMs > 0
-            ? options.segmentTimeoutInMs
-            : 600000;
-        const archiveDescriptor = yield fs.promises.open(archivePath, 'w');
-        const httpClient = new HttpClient('Warpbuilds/cache', undefined, {
-            socketTimeout: stallMs,
-            keepAlive: true
-        });
-        const run = new Run(httpClient, budgetMs);
-        let progress;
-        try {
+        yield downloadObjects(archivePath, options, (run) => downloadUtils_awaiter(this, void 0, void 0, function* () {
             // Use Range request to get total file size (works with PresignGetObject URLs)
             const { contentRange, etag } = yield probeSize(run, archiveLocation);
             if (!contentRange) {
@@ -98272,33 +98260,78 @@ function downloadUtils_downloadCacheHttpClientConcurrent(archiveLocation, archiv
             if (Number.isNaN(length)) {
                 throw new Error(`Could not interpret Content-Length: ${length}`);
             }
+            return [{ url: archiveLocation, size: length, etag }];
+        }));
+    });
+}
+/**
+ * Downloads a cache stored as separate chunk objects into one archive, each
+ * chunk after the ones before it and each with one request, so a CDN miss
+ * fills a chunk with one fetch from storage. The chunks share one set of
+ * connections and one deadline. The sizes come from the cache service, so
+ * there is no size probe, and chunks are written once, so no If-Match.
+ */
+function downloadUtils_downloadCacheChunksConcurrent(chunks, archivePath, options) {
+    return downloadUtils_awaiter(this, void 0, void 0, function* () {
+        yield downloadObjects(archivePath, options, () => downloadUtils_awaiter(this, void 0, void 0, function* () { return chunks; }));
+    });
+}
+const blockSize = (/* unused pure expression or super */ null && (4 * 1024 * 1024));
+/**
+ * Downloads the objects plan returns, one after another in the archive. plan
+ * runs inside the download, so its requests count against the deadline.
+ */
+function downloadObjects(archivePath, options, plan) {
+    return downloadUtils_awaiter(this, void 0, void 0, function* () {
+        var _a, _b;
+        const stallMs = (_a = options.timeoutInMs) !== null && _a !== void 0 ? _a : 30000;
+        const budgetMs = options.segmentTimeoutInMs && options.segmentTimeoutInMs > 0
+            ? options.segmentTimeoutInMs
+            : 600000;
+        const archiveDescriptor = yield fs.promises.open(archivePath, 'w');
+        const httpClient = new HttpClient('Warpbuilds/cache', undefined, {
+            socketTimeout: stallMs,
+            keepAlive: true
+        });
+        const run = new Run(httpClient, budgetMs);
+        let progress;
+        try {
+            const objects = yield plan(run);
+            const length = objects.reduce((sum, o) => sum + o.size, 0);
             yield archiveDescriptor.truncate(length);
-            const blockSize = 4 * 1024 * 1024;
-            let next = 0;
             let bytesDownloaded = 0;
             progress = new DownloadProgress(length);
             progress.startDisplayTimer();
             const progressFn = progress.onProgress();
-            const range = {
-                run,
-                archiveLocation,
-                etag,
-                fd: archiveDescriptor,
-                length,
-                stallMs,
-                onBytes: n => {
-                    bytesDownloaded += n;
-                    progressFn({ loadedBytes: bytesDownloaded });
-                }
-            };
+            let base = 0;
+            const contexts = objects.map((o) => {
+                const c = {
+                    run,
+                    archiveLocation: o.url,
+                    etag: o.etag,
+                    chunk: o.chunk,
+                    fd: archiveDescriptor,
+                    base,
+                    length: o.size,
+                    stallMs,
+                    onBytes: n => {
+                        bytesDownloaded += n;
+                        progressFn({ loadedBytes: bytesDownloaded });
+                    }
+                };
+                base += o.size;
+                return c;
+            });
+            const ranges = blocks(contexts);
             const worker = () => downloadUtils_awaiter(this, void 0, void 0, function* () {
-                while (!run.failure && next < length) {
-                    const offset = next;
-                    next += blockSize;
-                    yield downloadRange(range, offset, Math.min(blockSize, length - offset));
+                while (!run.failure) {
+                    const r = ranges.next();
+                    if (r.done)
+                        return;
+                    yield downloadRange(...r.value);
                 }
             });
-            const workers = Math.min((_b = options.downloadConcurrency) !== null && _b !== void 0 ? _b : 10, Math.ceil(length / blockSize));
+            const workers = Math.min((_b = options.downloadConcurrency) !== null && _b !== void 0 ? _b : 10, objects.reduce((n, o) => n + (o.chunk === undefined ? Math.ceil(o.size / blockSize) : 1), 0));
             yield Promise.all(Array.from({ length: workers }, () => downloadUtils_awaiter(this, void 0, void 0, function* () { return worker().catch(err => run.fail(err)); })));
             if (run.failure)
                 throw run.failure;
@@ -98394,6 +98427,21 @@ function probeSize(run, url) {
         }
     });
 }
+// How messages name a range: with its chunk's number when the archive comes in
+// chunks, since range offsets then start again in every chunk.
+function rangeName(c) {
+    return c.chunk === undefined ? 'Cache range' : `Cache chunk ${c.chunk} range`;
+}
+// Every range of every object, in archive order: 4 MiB ranges of a single
+// object, one range per chunk.
+function* blocks(contexts) {
+    for (const c of contexts) {
+        const step = c.chunk === undefined ? blockSize : c.length;
+        for (let offset = 0; offset < c.length; offset += step) {
+            yield [c, offset, Math.min(step, c.length - offset)];
+        }
+    }
+}
 // How long a range may go with no bytes at all, across its retries, before it
 // fails the download.
 const maxQuietMs = 120000;
@@ -98425,21 +98473,21 @@ function downloadRange(c, offset, count) {
                         throw fatal('The cache archive changed while it was downloading');
                     }
                     if (!retryable(status)) {
-                        throw fatal(`Cache range request answered ${status}`);
+                        throw fatal(`${rangeName(c)} request answered ${status}`);
                     }
-                    throw new Error(`Cache range request answered ${status}`);
+                    throw new Error(`${rangeName(c)} request answered ${status}`);
                 }
                 const contentRange = (_b = res.message.headers['content-range']) !== null && _b !== void 0 ? _b : '';
                 if (contentRange !== `bytes ${start}-${end}/${c.length}`) {
                     res.message.destroy();
-                    throw fatal(`Cache range request for bytes ${start}-${end} answered "${contentRange}"`);
+                    throw fatal(`${rangeName(c)} request for bytes ${start}-${end} answered "${contentRange}"`);
                 }
                 n = yield readBody(c, res.message, start, end - start + 1);
             }
             catch (err) {
                 if (err.fatal || c.run.failure)
                     throw (_c = c.run.failure) !== null && _c !== void 0 ? _c : err;
-                core.debug(`Cache range ${start}: ${err.message}`);
+                core.debug(`${rangeName(c)} ${start}: ${err.message}`);
             }
             got += n;
             if (n > 0) {
@@ -98447,7 +98495,7 @@ function downloadRange(c, offset, count) {
                 continue;
             }
             if (Date.now() - quietSince >= maxQuietMs) {
-                throw new Error(`Cache range at byte ${start} brought no data for ${Math.round(maxQuietMs / 1000)} s`);
+                throw new Error(`${rangeName(c)} at byte ${start} brought no data for ${Math.round(maxQuietMs / 1000)} s`);
             }
             yield c.run.sleep(Math.min(1000 * Math.pow(2, Math.min(tries - 1, 3)), 10000));
         }
@@ -98484,7 +98532,7 @@ function readBody(c, msg, position, expected) {
                 arm();
                 msg.on('data', (chunk) => {
                     if (n + chunk.length > expected) {
-                        writeError !== null && writeError !== void 0 ? writeError : (writeError = fatal(`Cache range at byte ${position} sent more than ${expected} bytes`));
+                        writeError !== null && writeError !== void 0 ? writeError : (writeError = fatal(`${rangeName(c)} at byte ${position} sent more than ${expected} bytes`));
                         msg.destroy();
                         return;
                     }
@@ -98493,7 +98541,7 @@ function readBody(c, msg, position, expected) {
                     writes = writes
                         .then(() => downloadUtils_awaiter(this, void 0, void 0, function* () {
                         if (!c.run.failure)
-                            yield writeAll(c.fd, chunk, at);
+                            yield writeAll(c.fd, chunk, c.base + at);
                     }))
                         .catch(err => {
                         writeError !== null && writeError !== void 0 ? writeError : (writeError = fatal(`Writing the cache archive: ${err.message}`));
@@ -98503,7 +98551,7 @@ function readBody(c, msg, position, expected) {
                     arm();
                 });
                 msg.on('close', () => resolve());
-                msg.on('error', err => core.debug(`Cache range ${position}: ${err.message}`));
+                msg.on('error', err => core.debug(`${rangeName(c)} ${position}: ${err.message}`));
             });
         }
         finally {
@@ -108697,6 +108745,11 @@ function uploadFileToS3(preSignedURLs, archivePath) {
         // Adjust concurrency based on the number of cpu cores
         if (external_os_.cpus().length > 4) {
             concurrency = 8;
+        }
+        // Timing variant: WARPBUILD_CACHE_UPLOAD_CONCURRENCY overrides it.
+        const override = Number(process.env['WARPBUILD_CACHE_UPLOAD_CONCURRENCY']);
+        if (override > 0) {
+            concurrency = override;
         }
         const fd = external_fs_.openSync(archivePath, 'r');
         core_debug(`Awaiting all uploads with concurrency limit of ${concurrency}`);
@@ -134081,7 +134134,7 @@ const blockId = {
         },
     },
 };
-const blocks = {
+const parameters_blocks = {
     parameterPath: "blocks",
     mapper: BlockLookupList,
 };
@@ -137189,7 +137242,7 @@ const commitBlockListOperationSpec = {
             headersMapper: BlockBlobCommitBlockListExceptionHeaders,
         },
     },
-    requestBody: blocks,
+    requestBody: parameters_blocks,
     queryParameters: [timeoutInSeconds, comp25],
     urlParameters: [url],
     headerParameters: [
@@ -149783,6 +149836,16 @@ var cacheHttpClient_awaiter = (undefined && undefined.__awaiter) || function (th
 
 
 const versionSalt = '1.0';
+// Keeps entries saved in chunked mode apart from every other client's.
+const chunkedVersionMarker = 'chunked-v1';
+// Chunked mode is on unless WARPBUILD_CACHE_CHUNKED is false. In it, the cache
+// version carries chunkedVersionMarker, saves ask for a chunked entry, and
+// restores read chunked entries.
+function isChunkedMode() {
+    var _a;
+    return (((_a = process.env['WARPBUILD_CACHE_CHUNKED']) !== null && _a !== void 0 ? _a : '').trim().toLowerCase() !==
+        'false');
+}
 // The limit on a whole S3/R2 download, in WARPBUILD_CACHE_DOWNLOAD_TIMEOUT_MINS.
 // SEGMENT_DOWNLOAD_TIMEOUT_MINS was never read for S3/R2, so values set for it
 // don't apply here. Unset or 0 keeps the 10 minute default.
@@ -149861,6 +149924,9 @@ function getCacheVersion(paths, compressionMethod, enableCrossOsArchive = false,
     if (!enableCrossArchArchive) {
         components.push(process.arch);
     }
+    if (isChunkedMode()) {
+        components.push(chunkedVersionMarker);
+    }
     // Add salt to cache version to support breaking changes in cache entry
     components.push(versionSalt);
     return external_crypto_.createHash('sha256').update(components.join('|')).digest('hex');
@@ -149905,7 +149971,8 @@ function getCacheEntry(key, restoreKeys, paths, options) {
             vcs_ref: getVCSRef(),
             annotations: getAnnotations(),
             restore_branches: Array.from(restoreBranches),
-            restore_repos: Array.from(restoreRepos)
+            restore_repos: Array.from(restoreRepos),
+            chunked: isChunkedMode()
         };
         const response = yield retryTypedResponse('getCacheEntry', () => cacheHttpClient_awaiter(this, void 0, void 0, function* () {
             return httpClient.postJson(getCacheApiUrl('cache/get'), getCacheRequest);
@@ -149918,8 +149985,15 @@ function getCacheEntry(key, restoreKeys, paths, options) {
             throw new HttpClientError(`Cache service responded with ${response.statusCode}`, response.statusCode);
         }
         const cacheResult = response.result;
+        const entry = cacheResult === null || cacheResult === void 0 ? void 0 : cacheResult.cache_entry;
         core.debug(`Cache Result:`);
-        core.debug(JSON.stringify(cacheResult));
+        core.debug(JSON.stringify({
+            provider: cacheResult === null || cacheResult === void 0 ? void 0 : cacheResult.provider,
+            cache_user_given_key: entry === null || entry === void 0 ? void 0 : entry.cache_user_given_key,
+            cache_version: entry === null || entry === void 0 ? void 0 : entry.cache_version,
+            cache_key: entry === null || entry === void 0 ? void 0 : entry.cache_key,
+            id: entry === null || entry === void 0 ? void 0 : entry.id
+        }));
         return cacheResult;
     });
 }
@@ -149986,6 +150060,23 @@ function downloadCache(provider, archiveLocation, archivePath, gcsToken) {
         }
     });
 }
+function downloadCacheChunks(chunks, archivePath) {
+    return cacheHttpClient_awaiter(this, void 0, void 0, function* () {
+        const parts = chunks.map(({ url, size }, i) => {
+            if (!url ||
+                typeof size !== 'number' ||
+                !Number.isSafeInteger(size) ||
+                size < 0) {
+                throw new Error(`Cache chunk ${i + 1} has no usable URL or size`);
+            }
+            return { url, size, chunk: i + 1 };
+        });
+        yield downloadCacheChunksConcurrent(parts, archivePath, {
+            timeoutInMs: 30000,
+            segmentTimeoutInMs: getDownloadTimeoutMs()
+        });
+    });
+}
 function downloadCacheSingleThread(provider, archiveLocation, archivePath, gcsToken) {
     return cacheHttpClient_awaiter(this, void 0, void 0, function* () {
         switch (provider) {
@@ -150039,7 +150130,8 @@ function reserveCache(cacheKey, numberOfChunks, cacheVersion) {
             content_type: 'application/zstd',
             vcs_repository: getVCSRepository(),
             vcs_ref: getVCSRef(),
-            annotations: getAnnotations()
+            annotations: getAnnotations(),
+            chunked: isChunkedMode()
         };
         const response = yield requestUtils_retryTypedResponse('reserveCache', () => cacheHttpClient_awaiter(this, void 0, void 0, function* () {
             return httpClient.postJson(getCacheApiUrl('cache/reserve'), reserveCacheRequest);
@@ -150047,8 +150139,8 @@ function reserveCache(cacheKey, numberOfChunks, cacheVersion) {
         return response;
     });
 }
-function commitCache(cacheKey, cacheVersion, uploadKey, uploadID, parts) {
-    return cacheHttpClient_awaiter(this, void 0, void 0, function* () {
+function commitCache(cacheKey_1, cacheVersion_1, uploadKey_1, uploadID_1, parts_1) {
+    return cacheHttpClient_awaiter(this, arguments, void 0, function* (cacheKey, cacheVersion, uploadKey, uploadID, parts, chunked = false) {
         const httpClient = createHttpClient();
         if (!parts) {
             parts = [];
@@ -150062,14 +150154,15 @@ function commitCache(cacheKey, cacheVersion, uploadKey, uploadID, parts) {
             vcs_type: 'github',
             vcs_repository: getVCSRepository(),
             vcs_ref: getVCSRef(),
-            annotations: getAnnotations()
+            annotations: getAnnotations(),
+            chunked
         };
         return yield requestUtils_retryTypedResponse('commitCache', () => cacheHttpClient_awaiter(this, void 0, void 0, function* () {
             return httpClient.postJson(getCacheApiUrl(`cache/commit`), commitCacheRequest);
         }));
     });
 }
-function saveCache(provider, cacheKey, cacheVersion, archivePath, S3UploadId, S3UploadKey, S3NumberOfChunks, S3PreSignedURLs, GCSAuthToken, GCSBucketName, GCSObjectName, AzureSASURL) {
+function saveCache(provider, cacheKey, cacheVersion, archivePath, S3UploadId, S3UploadKey, S3NumberOfChunks, S3PreSignedURLs, S3Chunked, GCSAuthToken, GCSBucketName, GCSObjectName, AzureSASURL) {
     return cacheHttpClient_awaiter(this, void 0, void 0, function* () {
         var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s, _t;
         const cacheSize = getArchiveFileSizeInBytes(archivePath);
@@ -150098,7 +150191,7 @@ function saveCache(provider, cacheKey, cacheVersion, archivePath, S3UploadId, S3
                 // Sort parts in ascending order by partNumber
                 completedParts.sort((a, b) => a.PartNumber - b.PartNumber);
                 core_debug('Committing cache');
-                commitCacheResponse = yield commitCache(cacheKey, cacheVersion, S3UploadKey, S3UploadId, completedParts);
+                commitCacheResponse = yield commitCache(cacheKey, cacheVersion, S3UploadKey, S3UploadId, completedParts, S3Chunked);
                 cacheKeyResponse =
                     (_f = (_c = (_b = (_a = commitCacheResponse.result) === null || _a === void 0 ? void 0 : _a.cache_entry) === null || _b === void 0 ? void 0 : _b.cache_user_given_key) !== null && _c !== void 0 ? _c : (_e = (_d = commitCacheResponse.result) === null || _d === void 0 ? void 0 : _d.s3) === null || _e === void 0 ? void 0 : _e.cache_key) !== null && _f !== void 0 ? _f : '';
                 break;
@@ -150663,6 +150756,9 @@ var cache_awaiter = (undefined && undefined.__awaiter) || function (thisArg, _ar
 
 
 
+// Chunks of a chunked entry reach the cache service's CDN as separate objects,
+// which it caches only up to 512 MB each.
+const maxChunkedModeChunkSize = 256 * 1024 * 1024;
 class ValidationError extends Error {
     constructor(message) {
         super(message);
@@ -150712,7 +150808,7 @@ function isFeatureAvailable() {
  */
 function restoreCache(paths_1, primaryKey_1, restoreKeys_1, options_1) {
     return cache_awaiter(this, arguments, void 0, function* (paths, primaryKey, restoreKeys, options, enableCrossOsArchive = false) {
-        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s, _t, _u, _v, _w;
+        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s, _t, _u, _v, _w, _x;
         const enableCrossArchArchive = (_a = getDownloadOptions(options).enableCrossArchArchive) !== null && _a !== void 0 ? _a : false;
         checkPaths(paths);
         checkKey(primaryKey);
@@ -150750,7 +150846,9 @@ function restoreCache(paths_1, primaryKey_1, restoreKeys_1, options_1) {
             switch (cacheEntry.provider) {
                 case 's3':
                 case 'r2': {
-                    if (!((_d = cacheEntry.s3) === null || _d === void 0 ? void 0 : _d.pre_signed_url)) {
+                    const chunks = (_e = (_d = cacheEntry.s3) === null || _d === void 0 ? void 0 : _d.chunks) !== null && _e !== void 0 ? _e : [];
+                    const archiveUrl = (_f = cacheEntry.s3) === null || _f === void 0 ? void 0 : _f.pre_signed_url;
+                    if (chunks.length === 0 && !archiveUrl) {
                         return undefined;
                     }
                     if (options === null || options === void 0 ? void 0 : options.lookupOnly) {
@@ -150758,7 +150856,12 @@ function restoreCache(paths_1, primaryKey_1, restoreKeys_1, options_1) {
                         return cacheKey;
                     }
                     try {
-                        yield cacheHttpClient.downloadCache('s3', (_e = cacheEntry.s3) === null || _e === void 0 ? void 0 : _e.pre_signed_url, archivePath);
+                        if (chunks.length > 0) {
+                            yield cacheHttpClient.downloadCacheChunks(chunks, archivePath);
+                        }
+                        else if (archiveUrl) {
+                            yield cacheHttpClient.downloadCache('s3', archiveUrl, archivePath);
+                        }
                     }
                     catch (error) {
                         core.debug(`Failed to download cache: ${error}`);
@@ -150775,22 +150878,22 @@ function restoreCache(paths_1, primaryKey_1, restoreKeys_1, options_1) {
                     break;
                 }
                 case 'gcs': {
-                    if (!((_f = cacheEntry.gcs) === null || _f === void 0 ? void 0 : _f.cache_key)) {
+                    if (!((_g = cacheEntry.gcs) === null || _g === void 0 ? void 0 : _g.cache_key)) {
                         return undefined;
                     }
                     if (options === null || options === void 0 ? void 0 : options.lookupOnly) {
                         core.info('Lookup only - skipping download');
                         return cacheKey;
                     }
-                    const archiveLocation = `gs://${(_g = cacheEntry.gcs) === null || _g === void 0 ? void 0 : _g.bucket_name}/${(_h = cacheEntry.gcs) === null || _h === void 0 ? void 0 : _h.cache_key}`;
+                    const archiveLocation = `gs://${(_h = cacheEntry.gcs) === null || _h === void 0 ? void 0 : _h.bucket_name}/${(_j = cacheEntry.gcs) === null || _j === void 0 ? void 0 : _j.cache_key}`;
                     // For GCS, we do a streaming download which means that we extract the archive while we are downloading it.
                     let readStream;
                     let downloadCommandPipe;
-                    if ((_j = cacheEntry === null || cacheEntry === void 0 ? void 0 : cacheEntry.gcs) === null || _j === void 0 ? void 0 : _j.pre_signed_url) {
-                        downloadCommandPipe = getDownloadCommandPipeForWget((_k = cacheEntry === null || cacheEntry === void 0 ? void 0 : cacheEntry.gcs) === null || _k === void 0 ? void 0 : _k.pre_signed_url);
+                    if ((_k = cacheEntry === null || cacheEntry === void 0 ? void 0 : cacheEntry.gcs) === null || _k === void 0 ? void 0 : _k.pre_signed_url) {
+                        downloadCommandPipe = getDownloadCommandPipeForWget((_l = cacheEntry === null || cacheEntry === void 0 ? void 0 : cacheEntry.gcs) === null || _l === void 0 ? void 0 : _l.pre_signed_url);
                     }
                     else {
-                        readStream = cacheHttpClient.downloadCacheStreaming('gcs', archiveLocation, (_o = (_m = (_l = cacheEntry === null || cacheEntry === void 0 ? void 0 : cacheEntry.gcs) === null || _l === void 0 ? void 0 : _l.short_lived_token) === null || _m === void 0 ? void 0 : _m.access_token) !== null && _o !== void 0 ? _o : '');
+                        readStream = cacheHttpClient.downloadCacheStreaming('gcs', archiveLocation, (_p = (_o = (_m = cacheEntry === null || cacheEntry === void 0 ? void 0 : cacheEntry.gcs) === null || _m === void 0 ? void 0 : _m.short_lived_token) === null || _o === void 0 ? void 0 : _o.access_token) !== null && _p !== void 0 ? _p : '');
                         if (!readStream) {
                             return undefined;
                         }
@@ -150805,7 +150908,7 @@ function restoreCache(paths_1, primaryKey_1, restoreKeys_1, options_1) {
                         yield new Promise(resolve => setTimeout(resolve, 1000));
                         // Try to download the cache using the non-streaming method
                         try {
-                            yield cacheHttpClient.downloadCache(cacheEntry.provider, archiveLocation, archivePath, (_r = (_q = (_p = cacheEntry.gcs) === null || _p === void 0 ? void 0 : _p.short_lived_token) === null || _q === void 0 ? void 0 : _q.access_token) !== null && _r !== void 0 ? _r : '');
+                            yield cacheHttpClient.downloadCache(cacheEntry.provider, archiveLocation, archivePath, (_s = (_r = (_q = cacheEntry.gcs) === null || _q === void 0 ? void 0 : _q.short_lived_token) === null || _r === void 0 ? void 0 : _r.access_token) !== null && _s !== void 0 ? _s : '');
                         }
                         catch (error) {
                             core.debug(`Failed to download cache: ${error}`);
@@ -150814,7 +150917,7 @@ function restoreCache(paths_1, primaryKey_1, restoreKeys_1, options_1) {
                             yield new Promise(resolve => setTimeout(resolve, 1000));
                             // Try to download the cache using the basic method
                             try {
-                                yield cacheHttpClient.downloadCacheSingleThread(cacheEntry.provider, archiveLocation, archivePath, (_u = (_t = (_s = cacheEntry.gcs) === null || _s === void 0 ? void 0 : _s.short_lived_token) === null || _t === void 0 ? void 0 : _t.access_token) !== null && _u !== void 0 ? _u : '');
+                                yield cacheHttpClient.downloadCacheSingleThread(cacheEntry.provider, archiveLocation, archivePath, (_v = (_u = (_t = cacheEntry.gcs) === null || _t === void 0 ? void 0 : _t.short_lived_token) === null || _u === void 0 ? void 0 : _u.access_token) !== null && _v !== void 0 ? _v : '');
                             }
                             catch (error) {
                                 core.info('Cache Miss. Failed to download cache.');
@@ -150832,7 +150935,7 @@ function restoreCache(paths_1, primaryKey_1, restoreKeys_1, options_1) {
                     break;
                 }
                 case 'azure_blob': {
-                    if (!((_v = cacheEntry.azure_blob) === null || _v === void 0 ? void 0 : _v.pre_signed_url)) {
+                    if (!((_w = cacheEntry.azure_blob) === null || _w === void 0 ? void 0 : _w.pre_signed_url)) {
                         return undefined;
                     }
                     if (options === null || options === void 0 ? void 0 : options.lookupOnly) {
@@ -150840,7 +150943,7 @@ function restoreCache(paths_1, primaryKey_1, restoreKeys_1, options_1) {
                         return cacheKey;
                     }
                     try {
-                        yield cacheHttpClient.downloadCache('azure_blob', (_w = cacheEntry.azure_blob) === null || _w === void 0 ? void 0 : _w.pre_signed_url, archivePath);
+                        yield cacheHttpClient.downloadCache('azure_blob', (_x = cacheEntry.azure_blob) === null || _x === void 0 ? void 0 : _x.pre_signed_url, archivePath);
                     }
                     catch (error) {
                         core.info('Cache Miss. Failed to download cache.');
@@ -150903,7 +151006,7 @@ function restoreCache(paths_1, primaryKey_1, restoreKeys_1, options_1) {
  */
 function cache_saveCache(paths_1, key_1, options_1) {
     return cache_awaiter(this, arguments, void 0, function* (paths, key, options, enableCrossOsArchive = false) {
-        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s, _t, _u, _v, _w, _x, _y, _z, _0, _1, _2, _3;
+        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s, _t, _u, _v, _w, _x, _y, _z, _0, _1, _2, _3, _4, _5;
         checkPaths(paths);
         checkKey(key);
         const enableCrossArchArchive = (_a = getUploadOptions(options).enableCrossArchArchive) !== null && _a !== void 0 ? _a : false;
@@ -150934,7 +151037,12 @@ function cache_saveCache(paths_1, key_1, options_1) {
             // Calculate number of chunks required. This is only required if backend is S3 as Google Cloud SDK will do it for us
             const uploadOptions = getUploadOptions(options);
             const maxChunkSize = (_b = uploadOptions === null || uploadOptions === void 0 ? void 0 : uploadOptions.uploadChunkSize) !== null && _b !== void 0 ? _b : 32 * 1024 * 1024; // Default 32MB
-            const numberOfChunks = Math.max(Math.floor(archiveFileSize / maxChunkSize), 1);
+            let numberOfChunks = Math.max(Math.floor(archiveFileSize / maxChunkSize), 1);
+            // Pieces are the archive size over numberOfChunks, rounded up, so the
+            // floor above lets one reach twice maxChunkSize.
+            if (isChunkedMode()) {
+                numberOfChunks = Math.max(numberOfChunks, Math.ceil(archiveFileSize / maxChunkedModeChunkSize));
+            }
             const reserveCacheResponse = yield reserveCache(key, numberOfChunks, cacheVersion);
             if (!requestUtils_isSuccessStatusCode(reserveCacheResponse === null || reserveCacheResponse === void 0 ? void 0 : reserveCacheResponse.statusCode)) {
                 core_debug(`Failed to reserve cache: ${reserveCacheResponse === null || reserveCacheResponse === void 0 ? void 0 : reserveCacheResponse.statusCode}`);
@@ -150953,21 +151061,21 @@ function cache_saveCache(paths_1, key_1, options_1) {
                 case 's3':
                 case 'r2':
                     core_debug(`Saving Cache to S3`);
-                    cacheKey = yield saveCache('s3', key, cacheVersion, archivePath, (_j = (_h = (_g = reserveCacheResponse === null || reserveCacheResponse === void 0 ? void 0 : reserveCacheResponse.result) === null || _g === void 0 ? void 0 : _g.s3) === null || _h === void 0 ? void 0 : _h.upload_id) !== null && _j !== void 0 ? _j : '', (_m = (_l = (_k = reserveCacheResponse === null || reserveCacheResponse === void 0 ? void 0 : reserveCacheResponse.result) === null || _k === void 0 ? void 0 : _k.s3) === null || _l === void 0 ? void 0 : _l.upload_key) !== null && _m !== void 0 ? _m : '', numberOfChunks, (_q = (_p = (_o = reserveCacheResponse === null || reserveCacheResponse === void 0 ? void 0 : reserveCacheResponse.result) === null || _o === void 0 ? void 0 : _o.s3) === null || _p === void 0 ? void 0 : _p.pre_signed_urls) !== null && _q !== void 0 ? _q : []);
+                    cacheKey = yield saveCache('s3', key, cacheVersion, archivePath, (_j = (_h = (_g = reserveCacheResponse === null || reserveCacheResponse === void 0 ? void 0 : reserveCacheResponse.result) === null || _g === void 0 ? void 0 : _g.s3) === null || _h === void 0 ? void 0 : _h.upload_id) !== null && _j !== void 0 ? _j : '', (_m = (_l = (_k = reserveCacheResponse === null || reserveCacheResponse === void 0 ? void 0 : reserveCacheResponse.result) === null || _k === void 0 ? void 0 : _k.s3) === null || _l === void 0 ? void 0 : _l.upload_key) !== null && _m !== void 0 ? _m : '', numberOfChunks, (_q = (_p = (_o = reserveCacheResponse === null || reserveCacheResponse === void 0 ? void 0 : reserveCacheResponse.result) === null || _o === void 0 ? void 0 : _o.s3) === null || _p === void 0 ? void 0 : _p.pre_signed_urls) !== null && _q !== void 0 ? _q : [], ((_s = (_r = reserveCacheResponse === null || reserveCacheResponse === void 0 ? void 0 : reserveCacheResponse.result) === null || _r === void 0 ? void 0 : _r.s3) === null || _s === void 0 ? void 0 : _s.chunked) === true);
                     break;
                 case 'gcs':
                     core_debug(`Saving Cache to GCS`);
                     cacheKey = yield saveCache('gcs', key, cacheVersion, archivePath, 
                     // S3 Params are undefined for GCS
-                    undefined, undefined, undefined, undefined, (_u = (_t = (_s = (_r = reserveCacheResponse === null || reserveCacheResponse === void 0 ? void 0 : reserveCacheResponse.result) === null || _r === void 0 ? void 0 : _r.gcs) === null || _s === void 0 ? void 0 : _s.short_lived_token) === null || _t === void 0 ? void 0 : _t.access_token) !== null && _u !== void 0 ? _u : '', (_x = (_w = (_v = reserveCacheResponse === null || reserveCacheResponse === void 0 ? void 0 : reserveCacheResponse.result) === null || _v === void 0 ? void 0 : _v.gcs) === null || _w === void 0 ? void 0 : _w.bucket_name) !== null && _x !== void 0 ? _x : '', (_0 = (_z = (_y = reserveCacheResponse === null || reserveCacheResponse === void 0 ? void 0 : reserveCacheResponse.result) === null || _y === void 0 ? void 0 : _y.gcs) === null || _z === void 0 ? void 0 : _z.cache_key) !== null && _0 !== void 0 ? _0 : '');
+                    undefined, undefined, undefined, undefined, undefined, (_w = (_v = (_u = (_t = reserveCacheResponse === null || reserveCacheResponse === void 0 ? void 0 : reserveCacheResponse.result) === null || _t === void 0 ? void 0 : _t.gcs) === null || _u === void 0 ? void 0 : _u.short_lived_token) === null || _v === void 0 ? void 0 : _v.access_token) !== null && _w !== void 0 ? _w : '', (_z = (_y = (_x = reserveCacheResponse === null || reserveCacheResponse === void 0 ? void 0 : reserveCacheResponse.result) === null || _x === void 0 ? void 0 : _x.gcs) === null || _y === void 0 ? void 0 : _y.bucket_name) !== null && _z !== void 0 ? _z : '', (_2 = (_1 = (_0 = reserveCacheResponse === null || reserveCacheResponse === void 0 ? void 0 : reserveCacheResponse.result) === null || _0 === void 0 ? void 0 : _0.gcs) === null || _1 === void 0 ? void 0 : _1.cache_key) !== null && _2 !== void 0 ? _2 : '');
                     break;
                 case 'azure_blob':
                     core_debug(`Saving Cache to Azure Blob`);
                     cacheKey = yield saveCache('azure_blob', key, cacheVersion, archivePath, 
                     // S3 Params are undefined for GCS
-                    undefined, undefined, undefined, undefined, 
+                    undefined, undefined, undefined, undefined, undefined, 
                     // GCS Params are undefined for Azure Blob
-                    undefined, undefined, undefined, (_3 = (_2 = (_1 = reserveCacheResponse === null || reserveCacheResponse === void 0 ? void 0 : reserveCacheResponse.result) === null || _1 === void 0 ? void 0 : _1.azure_blob) === null || _2 === void 0 ? void 0 : _2.pre_signed_url) !== null && _3 !== void 0 ? _3 : '');
+                    undefined, undefined, undefined, (_5 = (_4 = (_3 = reserveCacheResponse === null || reserveCacheResponse === void 0 ? void 0 : reserveCacheResponse.result) === null || _3 === void 0 ? void 0 : _3.azure_blob) === null || _4 === void 0 ? void 0 : _4.pre_signed_url) !== null && _5 !== void 0 ? _5 : '');
             }
         }
         catch (error) {
