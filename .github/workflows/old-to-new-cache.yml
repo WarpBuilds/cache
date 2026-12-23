@@ -1,0 +1,120 @@
+# Test branch, not for merge. Moves one cache from the released action (v2.1.0) to a build
+# that saves chunks, on preprod: the first restore falls back to the old copy and saves the
+# key again, the second uses the new copy, and a delete removes both.
+name: Old to new cache
+
+on:
+  push:
+    branches: [ayaan/old-to-new-cache-test]
+
+permissions:
+  contents: read
+
+env:
+  WARPBUILD_CACHE_URL: "https://cache.dev.warpbuild.dev"
+  KEY: old-to-new-${{ github.run_id }}
+  DATA: old-to-new-data
+
+jobs:
+  save-with-v2:
+    runs-on: warpdev-ubuntu-latest-x64-4x
+    timeout-minutes: 15
+    outputs:
+      sum: ${{ steps.data.outputs.sum }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate 200 MiB of random data
+        id: data
+        run: |
+          mkdir "$DATA"
+          head -c 209715200 /dev/urandom > "$DATA/big.bin"
+          echo "sum=$(sha256sum < "$DATA/big.bin" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Save with the released action
+        uses: WarpBuilds/cache/save@v2.1.0
+        with:
+          key: ${{ env.KEY }}
+          path: ${{ env.DATA }}
+      - name: Stored now - the old copy only
+        run: node old-to-new/lookup.mjs "$KEY" "$DATA" single none
+
+  first-restore:
+    needs: save-with-v2
+    runs-on: warpdev-ubuntu-latest-x64-4x
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore with the new build (its post step should save again)
+        id: cache
+        uses: ./
+        with:
+          key: ${{ env.KEY }}
+          path: ${{ env.DATA }}
+          fail-on-cache-miss: true
+      - name: Same bytes, reported as an exact hit
+        env:
+          SUM: ${{ needs.save-with-v2.outputs.sum }}
+          HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: |
+          echo "cache-hit=$HIT"
+          test "$HIT" = true
+          echo "$SUM  $DATA/big.bin" | sha256sum -c
+
+  second-restore:
+    needs: [save-with-v2, first-restore]
+    runs-on: warpdev-ubuntu-latest-x64-4x
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Stored now - the old copy and a chunked copy
+        run: node old-to-new/lookup.mjs "$KEY" "$DATA" single chunked
+      - name: Restore with the new build (its post step should not save)
+        id: cache
+        uses: ./
+        with:
+          key: ${{ env.KEY }}
+          path: ${{ env.DATA }}
+          fail-on-cache-miss: true
+      - name: Same bytes, reported as an exact hit
+        env:
+          SUM: ${{ needs.save-with-v2.outputs.sum }}
+          HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: |
+          echo "cache-hit=$HIT"
+          test "$HIT" = true
+          echo "$SUM  $DATA/big.bin" | sha256sum -c
+
+  delete:
+    needs: [save-with-v2, first-restore, second-restore]
+    if: always()
+    runs-on: warpdev-ubuntu-latest-x64-4x
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Delete with the new build
+        uses: ./
+        with:
+          key: ${{ env.KEY }}
+          path: ${{ env.DATA }}
+          delete-cache: true
+      - name: Stored now - nothing
+        run: node old-to-new/lookup.mjs "$KEY" "$DATA" none none
+      - name: Restore with the released action
+        id: old
+        uses: WarpBuilds/cache/restore@v2.1.0
+        with:
+          key: ${{ env.KEY }}
+          path: ${{ env.DATA }}
+      - name: Restore with the new build
+        id: new
+        uses: ./restore
+        with:
+          key: ${{ env.KEY }}
+          path: ${{ env.DATA }}
+      - name: Both missed
+        env:
+          OLD: ${{ steps.old.outputs.cache-matched-key }}
+          NEW: ${{ steps.new.outputs.cache-matched-key }}
+        run: |
+          echo "released action matched: '$OLD', new build matched: '$NEW'"
+          test -z "$OLD$NEW"
+          test ! -e "$DATA"
