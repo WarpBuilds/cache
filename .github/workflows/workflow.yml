@@ -144,6 +144,8 @@ jobs:
     services:
       squid-proxy:
         image: ubuntu/squid:latest
+        # Keep the proxy's connection list out of the job log.
+        options: --log-driver none
         ports:
           - 3128:3128
     env:
@@ -168,6 +170,8 @@ jobs:
     services:
       squid-proxy:
         image: ubuntu/squid:latest
+        # Keep the proxy's connection list out of the job log.
+        options: --log-driver none
         ports:
           - 3128:3128
     env:

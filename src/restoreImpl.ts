@@ -87,6 +87,12 @@ export async function restoreImpl(
         // Store the matched cache key in states
         stateProvider.setState(State.CacheMatchedKey, cacheKey);
 
+        // A cache that an earlier release saved is saved again at the end of
+        // the job, so its key gets an entry in the current version.
+        if (cache.restoredFromOlderVersion()) {
+            stateProvider.setState(State.CacheOlderVersion, "true");
+        }
+
         // Cache key that we get from restoreCache is not exact match of requested cache key. It has repo and owner details prepended.
         const isExactKeyMatch = utils.isExactKeyMatch(
             core.getInput(Inputs.Key, { required: true }),

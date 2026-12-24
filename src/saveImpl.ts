@@ -55,10 +55,15 @@ export async function saveImpl(
         const restoredKey = stateProvider.getCacheState();
 
         if (utils.isExactKeyMatch(primaryKey, restoredKey)) {
+            if (stateProvider.getState(State.CacheOlderVersion) !== "true") {
+                core.info(
+                    `Cache hit occurred on the primary key ${primaryKey}, not saving cache.`
+                );
+                return;
+            }
             core.info(
-                `Cache hit occurred on the primary key ${primaryKey}, not saving cache.`
+                `Cache hit occurred on the primary key ${primaryKey} in a cache saved by an earlier version of this action, saving it again.`
             );
-            return;
         }
 
         const cachePaths = utils.getInputAsArray(Inputs.Path, {

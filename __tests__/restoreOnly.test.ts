@@ -29,6 +29,7 @@ jest.unstable_mockModule("@actions/core", () => ({
 // Mock @actions/cache
 jest.unstable_mockModule("@actions/cache", () => ({
     restoreCache: jest.fn(),
+    restoredFromOlderVersion: jest.fn(() => false),
     saveCache: jest.fn(),
     isFeatureAvailable: jest.fn(() => true),
     ReserveCacheError: class ReserveCacheError extends Error {

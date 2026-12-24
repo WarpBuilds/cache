@@ -18,7 +18,8 @@ export enum Outputs {
 
 export enum State {
     CachePrimaryKey = "CACHE_KEY",
-    CacheMatchedKey = "CACHE_RESULT"
+    CacheMatchedKey = "CACHE_RESULT",
+    CacheOlderVersion = "CACHE_OLDER_VERSION"
 }
 
 export enum Events {

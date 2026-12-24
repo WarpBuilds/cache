@@ -168,6 +168,36 @@ test("save with exact match returns early", async () => {
     expect(core.setFailed).toHaveBeenCalledTimes(0);
 });
 
+test("save with exact match on a cache from an earlier version saves again", async () => {
+    const primaryKey = "Linux-node-bb828da54c148048dd17899ba9fda624811cfb43";
+
+    (core.getState as jest.Mock)
+        .mockReturnValueOnce(primaryKey)
+        .mockReturnValueOnce(primaryKey)
+        .mockReturnValueOnce("true");
+
+    const inputPath = "node_modules";
+    testUtils.setInput(Inputs.Path, inputPath);
+
+    const cacheId = 4;
+    (cache.saveCache as jest.Mock).mockResolvedValue(cacheId);
+
+    await saveImpl(new StateProvider());
+
+    expect(core.getState).toHaveBeenNthCalledWith(3, "CACHE_OLDER_VERSION");
+    expect(cache.saveCache).toHaveBeenCalledTimes(1);
+    expect(cache.saveCache).toHaveBeenCalledWith(
+        [inputPath],
+        primaryKey,
+        { enableCrossArchArchive: false, uploadChunkSize: undefined },
+        false
+    );
+    expect(core.info).toHaveBeenCalledWith(
+        `Cache hit occurred on the primary key ${primaryKey} in a cache saved by an earlier version of this action, saving it again.`
+    );
+    expect(core.setFailed).toHaveBeenCalledTimes(0);
+});
+
 test("save with missing input outputs warning", async () => {
     const primaryKey = "Linux-node-bb828da54c148048dd17899ba9fda624811cfb43";
     const savedCacheKey = "Linux-node-";

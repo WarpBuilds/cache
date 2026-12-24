@@ -137,7 +137,7 @@ jobs:
 ```
 
 > **Note**
-> You must use the `cache` or `restore` action in your workflow before you need to use the files that might be restored from the cache. If the provided `key` matches an existing cache, a new cache is not created and if the provided `key` doesn't match an existing cache, a new cache is automatically created provided the job completes successfully.
+> You must use the `cache` or `restore` action in your workflow before you need to use the files that might be restored from the cache. If the provided `key` matches an existing cache, a new cache is not created, unless that cache was saved by a release of this action from before chunked caches, in which case it is saved once more in the new format. If the provided `key` doesn't match an existing cache, a new cache is automatically created provided the job completes successfully.
 
 ## Caching Strategies
 

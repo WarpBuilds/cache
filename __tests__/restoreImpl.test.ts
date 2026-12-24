@@ -29,6 +29,7 @@ jest.unstable_mockModule("@actions/core", () => ({
 // Mock @actions/cache
 jest.unstable_mockModule("@actions/cache", () => ({
     restoreCache: jest.fn(),
+    restoredFromOlderVersion: jest.fn(() => false),
     saveCache: jest.fn(),
     isFeatureAvailable: jest.fn(() => true),
     ReserveCacheError: class ReserveCacheError extends Error {
@@ -343,6 +344,21 @@ test("restore with cache found for key", async () => {
     expect(core.setOutput).toHaveBeenCalledTimes(1);
     expect(core.setOutput).toHaveBeenCalledWith("cache-hit", "true");
     expect(core.info).toHaveBeenCalledWith(`Cache restored from key: ${key}`);
+    expect(core.setFailed).toHaveBeenCalledTimes(0);
+});
+
+test("restore of a cache from an earlier version marks it to be saved again", async () => {
+    const key = "node-test";
+    testUtils.setInputs({ path: "node_modules", key });
+
+    jest.mocked(cache.restoreCache).mockResolvedValue(key);
+    jest.mocked(cache.restoredFromOlderVersion).mockReturnValueOnce(true);
+
+    await restoreImpl(new StateProvider());
+
+    expect(core.saveState).toHaveBeenCalledWith("CACHE_RESULT", key);
+    expect(core.saveState).toHaveBeenCalledWith("CACHE_OLDER_VERSION", "true");
+    expect(core.setOutput).toHaveBeenCalledWith("cache-hit", "true");
     expect(core.setFailed).toHaveBeenCalledTimes(0);
 });
 
