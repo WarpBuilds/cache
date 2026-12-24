@@ -73,6 +73,7 @@ test("NullStateProvider saves outputs", async () => {
     const nullStateProvider: IStateProvider = new NullStateProvider();
     nullStateProvider.setState(State.CacheMatchedKey, "outputValue");
     nullStateProvider.setState(State.CachePrimaryKey, "node-cache");
+    nullStateProvider.setState(State.CacheOlderVersion, "true");
     nullStateProvider.getState("outputKey");
     nullStateProvider.getCacheState();
 
